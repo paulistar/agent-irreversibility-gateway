@@ -1,0 +1,42 @@
+{
+  "name": "agent-irreversibility-gateway",
+  "version": "1.0.0",
+  "description": "Deterministic action execution gateway for AI agents and MCP tools with 4-tier reversibility budgets, payload-bound approvals, and UNKNOWN timeout reconciliation.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "security",
+    "guardrails",
+    "reversibility",
+    "idempotency",
+    "multi-tenant"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
