@@ -1,7 +1,11 @@
 import { computePayloadHash, PayloadApprovalStore } from './approval.js';
 import { TaskBudgetConfig, TaskCircuitBreaker } from './circuit-breaker.js';
 import { TenantArgPolicy, validateDelegationAndArgs } from './delegation.js';
-import { EffectLedgerStore, InMemoryEffectLedger } from './ledger.js';
+import {
+  type EffectLedgerEntry,
+  type EffectLedgerStore,
+  InMemoryEffectLedger,
+} from './ledger.js';
 import { ToolManifestRegistry } from './tool-pinning.js';
 import {
   ExecutionRequest,
@@ -135,6 +139,15 @@ export class ActionExecutionGateway {
           output: existing.afterState,
         };
       }
+      if (existing.status === 'FAILED') {
+        return {
+          status: 'FAILED',
+          idempotencyKey,
+          tier: registered.definition.tier,
+          ledgerEntryId: existing.id,
+          reason: existing.reason ?? 'PRIOR_EXECUTION_FAILED',
+        };
+      }
     }
 
     const requiresApproval =
@@ -250,5 +263,34 @@ export class ActionExecutionGateway {
         reason: message,
       };
     }
+  }
+
+  async reconcileUnknown(input: {
+    idempotencyKey: string;
+    resolution: 'COMMITTED' | 'FAILED' | 'COMPENSATED';
+    afterState?: unknown;
+    reason?: string;
+  }): Promise<EffectLedgerEntry> {
+    const existing = await this.ledger.findByIdempotencyKey(input.idempotencyKey);
+    if (!existing) {
+      throw new Error(`LEDGER_ENTRY_NOT_FOUND:${input.idempotencyKey}`);
+    }
+    if (existing.status !== 'UNKNOWN') {
+      throw new Error(`CANNOT_RECONCILE_NON_UNKNOWN_STATE:${existing.status}`);
+    }
+
+    const updated = await this.ledger.updateStatus(existing.id, input.resolution, {
+      afterState: input.afterState,
+      reason: input.reason ?? `Reconciled as ${input.resolution}`,
+    });
+    if (!updated) {
+      throw new Error(`LEDGER_UPDATE_FAILED:${existing.id}`);
+    }
+
+    this.circuitBreaker.recordOutcome(
+      existing.taskId,
+      input.resolution === 'FAILED' ? 'FAILED' : 'COMMITTED'
+    );
+    return updated;
   }
 }

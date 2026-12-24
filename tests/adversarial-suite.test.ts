@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   ActionExecutionGateway,
   PayloadApprovalStore,
+  PostgresEffectLedger,
   ReversibilityTier,
   type DelegationContext,
   type EffectLedgerStore,
+  type SqlEffectExecutor,
   type ToolDefinition,
 } from '../src/index.js';
 
@@ -303,5 +305,105 @@ describe('12-Point Adversarial Security Suite', () => {
     expect(ok2.status).toBe('COMMITTED');
     expect(blocked3.status).toBe('DENIED');
     expect(blocked3.reason).toBe('TASK_STEP_BUDGET_EXCEEDED');
+  });
+
+  it('T13: resolves UNKNOWN state via reconcileUnknown and replays safely afterwards', async () => {
+    const gw = new ActionExecutionGateway({ now: () => 1_700_000_000_000 });
+    gw.registerTool(ISSUE_REFUND_TOOL, async () => ({ timedOut: true }));
+
+    const first = await gw.execute({
+      toolName: 'issue_refund',
+      args: { orderId: 'ord-reconcile', amountCents: 2000 },
+      delegation: makeBaseContext(),
+      metadata: { workflowId: 'wf-13', stepId: 'refund-1' },
+      amountCents: 2000,
+    });
+    expect(first.status).toBe('UNKNOWN');
+
+    const reconciled = await gw.reconcileUnknown({
+      idempotencyKey: 'wf-13:refund-1',
+      resolution: 'COMMITTED',
+      afterState: { refundId: 're_verified_1' },
+      reason: 'Confirmed via provider lookup',
+    });
+    expect(reconciled.status).toBe('COMMITTED');
+
+    const after = await gw.execute({
+      toolName: 'issue_refund',
+      args: { orderId: 'ord-reconcile', amountCents: 2000 },
+      delegation: makeBaseContext(),
+      metadata: { workflowId: 'wf-13', stepId: 'refund-1' },
+      amountCents: 2000,
+    });
+    expect(after.status).toBe('REPLAYED');
+    expect(after.output).toEqual({ refundId: 're_verified_1' });
+  });
+
+  it('T14: persists and updates effect records via PostgresEffectLedger', async () => {
+    const rows = new Map<string, Record<string, unknown>>();
+    const mockSql: SqlEffectExecutor = {
+      async query(sql, params = []) {
+        if (sql.includes('INSERT INTO agent_effects')) {
+          const row = {
+            id: params[0],
+            tenant_id: params[1],
+            task_id: params[2],
+            agent_id: params[3],
+            tool_name: params[4],
+            reversibility_tier: params[5],
+            idempotency_key: params[6],
+            status: params[7],
+            payload_hash: params[8],
+            tool_schema_hash: params[9],
+            approval_id: params[10],
+            model_requested: params[11],
+            model_answered: params[12],
+            prompt_hash: params[13],
+            before_state: null,
+            after_state: null,
+            reason: params[16],
+            created_at: params[17],
+            updated_at: params[17],
+          };
+          rows.set(String(params[0]), row);
+          return { rows: [row as never] };
+        }
+        if (sql.includes('WHERE idempotency_key = $1')) {
+          const match = [...rows.values()].find((r) => r.idempotency_key === params[0]);
+          return { rows: match ? [match as never] : [] };
+        }
+        if (sql.includes('UPDATE agent_effects')) {
+          const match = rows.get(String(params[0]));
+          if (!match) return { rows: [] };
+          match.status = params[1];
+          match.after_state = params[2] ? JSON.parse(String(params[2])) : match.after_state;
+          match.reason = params[3] ?? match.reason;
+          return { rows: [match as never] };
+        }
+        if (sql.includes('WHERE task_id = $1')) {
+          return { rows: [...rows.values()].filter((r) => r.task_id === params[0]) as never[] };
+        }
+        return { rows: [] };
+      },
+    };
+
+    const pgLedger = new PostgresEffectLedger(mockSql, () => 1_700_000_000_000);
+    const created = await pgLedger.append({
+      tenantId: 't1',
+      taskId: 'task-pg',
+      agentId: 'a1',
+      toolName: 'issue_refund',
+      tier: ReversibilityTier.COMPENSATABLE,
+      idempotencyKey: 'wf-pg:1',
+      status: 'EXECUTING',
+      payloadHash: 'abc',
+      toolSchemaHash: 'def',
+    });
+    expect((await pgLedger.findByIdempotencyKey('wf-pg:1'))?.id).toBe(created.id);
+    const updated = await pgLedger.updateStatus(created.id, 'COMMITTED', {
+      afterState: { ok: true },
+    });
+    expect(updated?.status).toBe('COMMITTED');
+    expect(await pgLedger.listByTask('task-pg')).toHaveLength(1);
   });
 });

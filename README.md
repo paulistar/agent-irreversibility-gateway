@@ -35,6 +35,11 @@ npm run build
 npm test
 ```
 
+## Reconciliation & PostgreSQL Ledger
+
+- Use `PostgresEffectLedger` with `AGENT_EFFECTS_MIGRATION_SQL` for durable transactional persistence.
+- When a downstream timeout records `UNKNOWN`, subsequent calls with the same `workflowId:stepId` idempotency key fail closed until `gateway.reconcileUnknown({ idempotencyKey, resolution, afterState })` verifies the external provider state.
+
 ## License
 
 MIT
