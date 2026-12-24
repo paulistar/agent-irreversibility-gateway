@@ -282,6 +282,7 @@ export class ActionExecutionGateway {
     const updated = await this.ledger.updateStatus(existing.id, input.resolution, {
       afterState: input.afterState,
       reason: input.reason ?? `Reconciled as ${input.resolution}`,
+      expectedStatus: 'UNKNOWN',
     });
     if (!updated) {
       throw new Error(`LEDGER_UPDATE_FAILED:${existing.id}`);

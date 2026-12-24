@@ -29,7 +29,7 @@ export interface EffectLedgerStore {
   updateStatus(
     id: string,
     status: EffectStatus,
-    patch?: { afterState?: unknown; reason?: string }
+    patch?: { afterState?: unknown; reason?: string; expectedStatus?: EffectStatus }
   ): Promise<EffectLedgerEntry | null>;
   listByTask(taskId: string): Promise<EffectLedgerEntry[]>;
 }
@@ -97,10 +97,11 @@ export class InMemoryEffectLedger implements EffectLedgerStore {
   async updateStatus(
     id: string,
     status: EffectStatus,
-    patch: { afterState?: unknown; reason?: string } = {}
+    patch: { afterState?: unknown; reason?: string; expectedStatus?: EffectStatus } = {}
   ): Promise<EffectLedgerEntry | null> {
     const existing = this.byId.get(id);
     if (!existing) return null;
+    if (patch.expectedStatus && existing.status !== patch.expectedStatus) return null;
     const updated: EffectLedgerEntry = {
       ...existing,
       status,
@@ -230,7 +231,7 @@ export class PostgresEffectLedger implements EffectLedgerStore {
   async updateStatus(
     id: string,
     status: EffectStatus,
-    patch: { afterState?: unknown; reason?: string } = {}
+    patch: { afterState?: unknown; reason?: string; expectedStatus?: EffectStatus } = {}
   ): Promise<EffectLedgerEntry | null> {
     const nowIso = new Date(this.now()).toISOString();
     const res = await this.db.query<PostgresEffectRow>(
@@ -240,6 +241,7 @@ export class PostgresEffectLedger implements EffectLedgerStore {
            reason = COALESCE($4, reason),
            updated_at = $5
        WHERE id = $1
+         AND ($6::text IS NULL OR status = $6)
        RETURNING *`,
       [
         id,
@@ -247,6 +249,7 @@ export class PostgresEffectLedger implements EffectLedgerStore {
         patch.afterState !== undefined ? JSON.stringify(patch.afterState) : null,
         patch.reason ?? null,
         nowIso,
+        patch.expectedStatus ?? null,
       ]
     );
     return res.rows[0] ? mapEffectRow(res.rows[0]) : null;
