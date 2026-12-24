@@ -63,7 +63,11 @@ export class ActionExecutionGateway {
     presentedToolDef?: ToolDefinition
   ): Promise<GatewayExecutionResult> {
     const registered = this.tools.get(req.toolName);
-    const idempotencyKey = `${req.metadata.workflowId}:${req.metadata.stepId}`;
+    const idempotencyKey = JSON.stringify([
+      req.delegation.tenantId,
+      req.metadata.workflowId,
+      req.metadata.stepId,
+    ]);
 
     if (!registered) {
       return {
@@ -71,6 +75,15 @@ export class ActionExecutionGateway {
         idempotencyKey,
         tier: ReversibilityTier.READ_ONLY,
         reason: `UNKNOWN_TOOL:${req.toolName}`,
+      };
+    }
+
+    if (presentedToolDef && presentedToolDef.name !== req.toolName) {
+      return {
+        status: 'DENIED',
+        idempotencyKey,
+        tier: registered.definition.tier,
+        reason: 'MCP_TOOL_METADATA_TAMPERED',
       };
     }
 
@@ -82,19 +95,6 @@ export class ActionExecutionGateway {
         idempotencyKey,
         tier: registered.definition.tier,
         reason: 'MCP_TOOL_METADATA_TAMPERED',
-      };
-    }
-
-    const budgetCheck = this.circuitBreaker.checkAndReserve(
-      req.delegation.taskId,
-      registered.definition.estimatedCostCents ?? 0
-    );
-    if (!budgetCheck.allowed) {
-      return {
-        status: 'DENIED',
-        idempotencyKey,
-        tier: registered.definition.tier,
-        reason: budgetCheck.reason,
       };
     }
 
@@ -118,8 +118,75 @@ export class ActionExecutionGateway {
       };
     }
 
-    const existing = await this.ledger.findByIdempotencyKey(idempotencyKey);
+    const hasAmountCap =
+      registered.definition.tier === ReversibilityTier.COMPENSATABLE &&
+      registered.definition.autoApproveMaxAmountCents !== undefined;
+
+    if (hasAmountCap) {
+      if (
+        typeof req.amountCents !== 'number' ||
+        !Number.isFinite(req.amountCents) ||
+        req.amountCents < 0
+      ) {
+        return {
+          status: 'DENIED',
+          idempotencyKey,
+          tier: registered.definition.tier,
+          reason: 'INVALID_OR_MISSING_AMOUNT_CENTS',
+        };
+      }
+    }
+
+    let payloadHash: string;
+    try {
+      payloadHash = computePayloadHash(
+        req.delegation.tenantId,
+        req.toolName,
+        delegationCheck.sanitizedArgs,
+        req.amountCents
+      );
+    } catch (err) {
+      return {
+        status: 'DENIED',
+        idempotencyKey,
+        tier: registered.definition.tier,
+        reason: err instanceof Error ? err.message : 'INVALID_PAYLOAD',
+      };
+    }
+
+    const existing = await this.ledger.findByIdempotencyKey(req.delegation.tenantId, idempotencyKey);
     if (existing) {
+      if (
+        existing.tenantId !== req.delegation.tenantId ||
+        existing.toolName !== req.toolName ||
+        existing.payloadHash !== payloadHash
+      ) {
+        return {
+          status: 'DENIED',
+          idempotencyKey,
+          tier: registered.definition.tier,
+          ledgerEntryId: existing.id,
+          reason: 'IDEMPOTENCY_KEY_PAYLOAD_CONFLICT',
+        };
+      }
+      if (existing.status === 'EXECUTING') {
+        return {
+          status: 'DENIED',
+          idempotencyKey,
+          tier: registered.definition.tier,
+          ledgerEntryId: existing.id,
+          reason: 'EXECUTION_ALREADY_IN_PROGRESS',
+        };
+      }
+      if (existing.status === 'COMPENSATED') {
+        return {
+          status: 'DENIED',
+          idempotencyKey,
+          tier: registered.definition.tier,
+          ledgerEntryId: existing.id,
+          reason: 'PRIOR_EXECUTION_COMPENSATED',
+        };
+      }
       if (existing.status === 'UNKNOWN') {
         return {
           status: 'UNKNOWN',
@@ -150,11 +217,24 @@ export class ActionExecutionGateway {
       }
     }
 
+    const budgetCheck = this.circuitBreaker.checkAndReserve(
+      req.delegation.tenantId,
+      req.delegation.taskId,
+      registered.definition.estimatedCostCents ?? 0
+    );
+    if (!budgetCheck.allowed) {
+      return {
+        status: 'DENIED',
+        idempotencyKey,
+        tier: registered.definition.tier,
+        reason: budgetCheck.reason,
+      };
+    }
+
     const requiresApproval =
       registered.definition.tier === ReversibilityTier.IRREVERSIBLE ||
-      (registered.definition.tier === ReversibilityTier.COMPENSATABLE &&
-        registered.definition.autoApproveMaxAmountCents !== undefined &&
-        (req.amountCents ?? 0) > registered.definition.autoApproveMaxAmountCents);
+      (hasAmountCap &&
+        (req.amountCents as number) > (registered.definition.autoApproveMaxAmountCents as number));
 
     if (requiresApproval) {
       if (!req.approvalTokenId) {
@@ -165,28 +245,23 @@ export class ActionExecutionGateway {
           reason: 'HUMAN_APPROVAL_REQUIRED',
         };
       }
-      const approvalCheck = this.approvals.consumeApproval({
+      const preCheck = this.approvals.verifyApproval({
         approvalId: req.approvalTokenId,
         tenantId: req.delegation.tenantId,
         agentId: req.delegation.agentId,
         toolName: req.toolName,
         args: delegationCheck.sanitizedArgs,
+        amountCents: req.amountCents,
       });
-      if (!approvalCheck.valid) {
+      if (!preCheck.valid) {
         return {
           status: 'DENIED',
           idempotencyKey,
           tier: registered.definition.tier,
-          reason: approvalCheck.reason,
+          reason: preCheck.reason,
         };
       }
     }
-
-    const payloadHash = computePayloadHash(
-      req.delegation.tenantId,
-      req.toolName,
-      delegationCheck.sanitizedArgs
-    );
 
     let ledgerEntryId: string;
     try {
@@ -216,45 +291,44 @@ export class ActionExecutionGateway {
       };
     }
 
+    if (requiresApproval && req.approvalTokenId) {
+      const approvalConsume = this.approvals.consumeApproval({
+        approvalId: req.approvalTokenId,
+        tenantId: req.delegation.tenantId,
+        agentId: req.delegation.agentId,
+        toolName: req.toolName,
+        args: delegationCheck.sanitizedArgs,
+        amountCents: req.amountCents,
+      });
+      if (!approvalConsume.valid) {
+        await this.ledger
+          .updateStatus(ledgerEntryId, 'DENIED', {
+            reason: approvalConsume.reason ?? 'APPROVAL_CONSUME_FAILED',
+            expectedStatus: 'EXECUTING',
+          })
+          .catch(() => {});
+        return {
+          status: 'DENIED',
+          idempotencyKey,
+          tier: registered.definition.tier,
+          ledgerEntryId,
+          reason: approvalConsume.reason,
+        };
+      }
+    }
+
+    let result: { output?: unknown; afterState?: unknown; timedOut?: boolean };
     try {
-      const result = await registered.handler(delegationCheck.sanitizedArgs, {
+      result = await registered.handler(delegationCheck.sanitizedArgs, {
         tenantId: req.delegation.tenantId,
         taskId: req.delegation.taskId,
         agentId: req.delegation.agentId,
         idempotencyKey,
       });
-
-      if (result.timedOut) {
-        await this.ledger.updateStatus(ledgerEntryId, 'UNKNOWN', {
-          reason: 'DOWNSTREAM_TIMEOUT',
-        });
-        this.circuitBreaker.recordOutcome(req.delegation.taskId, 'UNKNOWN');
-        return {
-          status: 'UNKNOWN',
-          idempotencyKey,
-          tier: registered.definition.tier,
-          ledgerEntryId,
-          reconciliationRequired: true,
-          reason: 'DOWNSTREAM_TIMEOUT',
-        };
-      }
-
-      await this.ledger.updateStatus(ledgerEntryId, 'COMMITTED', {
-        afterState: result.afterState ?? result.output,
-      });
-      this.circuitBreaker.recordOutcome(req.delegation.taskId, 'COMMITTED');
-
-      return {
-        status: 'COMMITTED',
-        idempotencyKey,
-        tier: registered.definition.tier,
-        ledgerEntryId,
-        output: result.output,
-      };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'EXECUTION_FAILED';
-      await this.ledger.updateStatus(ledgerEntryId, 'FAILED', { reason: message });
-      this.circuitBreaker.recordOutcome(req.delegation.taskId, 'FAILED');
+      await this.ledger.updateStatus(ledgerEntryId, 'FAILED', { reason: message }).catch(() => {});
+      this.circuitBreaker.recordOutcome(req.delegation.tenantId, req.delegation.taskId, 'FAILED');
       return {
         status: 'FAILED',
         idempotencyKey,
@@ -263,34 +337,93 @@ export class ActionExecutionGateway {
         reason: message,
       };
     }
+
+    if (result.timedOut) {
+      await this.ledger
+        .updateStatus(ledgerEntryId, 'UNKNOWN', { reason: 'DOWNSTREAM_TIMEOUT' })
+        .catch(() => {});
+      this.circuitBreaker.recordOutcome(req.delegation.tenantId, req.delegation.taskId, 'UNKNOWN');
+      return {
+        status: 'UNKNOWN',
+        idempotencyKey,
+        tier: registered.definition.tier,
+        ledgerEntryId,
+        reconciliationRequired: true,
+        reason: 'DOWNSTREAM_TIMEOUT',
+      };
+    }
+
+    try {
+      await this.ledger.updateStatus(ledgerEntryId, 'COMMITTED', {
+        afterState: result.afterState ?? result.output,
+      });
+    } catch {
+      await this.ledger
+        .updateStatus(ledgerEntryId, 'UNKNOWN', {
+          reason: 'POST_EXECUTION_LEDGER_COMMIT_FAILED',
+        })
+        .catch(() => {});
+      this.circuitBreaker.recordOutcome(req.delegation.tenantId, req.delegation.taskId, 'UNKNOWN');
+      return {
+        status: 'UNKNOWN',
+        idempotencyKey,
+        tier: registered.definition.tier,
+        ledgerEntryId,
+        reconciliationRequired: true,
+        reason: 'POST_EXECUTION_LEDGER_COMMIT_FAILED',
+      };
+    }
+
+    this.circuitBreaker.recordOutcome(req.delegation.tenantId, req.delegation.taskId, 'COMMITTED');
+    return {
+      status: 'COMMITTED',
+      idempotencyKey,
+      tier: registered.definition.tier,
+      ledgerEntryId,
+      output: result.output,
+    };
   }
 
   async reconcileUnknown(input: {
+    tenantId: string;
     idempotencyKey: string;
     resolution: 'COMMITTED' | 'FAILED' | 'COMPENSATED';
     afterState?: unknown;
     reason?: string;
+    allowStaleExecuting?: boolean;
+    staleAfterMs?: number;
   }): Promise<EffectLedgerEntry> {
-    const existing = await this.ledger.findByIdempotencyKey(input.idempotencyKey);
+    const existing = await this.ledger.findByIdempotencyKey(input.tenantId, input.idempotencyKey);
     if (!existing) {
       throw new Error(`LEDGER_ENTRY_NOT_FOUND:${input.idempotencyKey}`);
     }
-    if (existing.status !== 'UNKNOWN') {
+    if (existing.tenantId !== input.tenantId) {
+      throw new Error(`LEDGER_ENTRY_TENANT_MISMATCH:${input.idempotencyKey}`);
+    }
+
+    const isStaleExecuting =
+      existing.status === 'EXECUTING' &&
+      (input.allowStaleExecuting === true ||
+        this.now() - existing.createdAtMs >= (input.staleAfterMs ?? 30_000));
+
+    if (existing.status !== 'UNKNOWN' && !isStaleExecuting) {
       throw new Error(`CANNOT_RECONCILE_NON_UNKNOWN_STATE:${existing.status}`);
     }
 
     const updated = await this.ledger.updateStatus(existing.id, input.resolution, {
       afterState: input.afterState,
       reason: input.reason ?? `Reconciled as ${input.resolution}`,
-      expectedStatus: 'UNKNOWN',
+      expectedStatus: existing.status,
     });
     if (!updated) {
       throw new Error(`LEDGER_UPDATE_FAILED:${existing.id}`);
     }
 
     this.circuitBreaker.recordOutcome(
+      existing.tenantId,
       existing.taskId,
-      input.resolution === 'FAILED' ? 'FAILED' : 'COMMITTED'
+      input.resolution === 'FAILED' ? 'FAILED' : 'COMMITTED',
+      { fromReconciliation: true }
     );
     return updated;
   }

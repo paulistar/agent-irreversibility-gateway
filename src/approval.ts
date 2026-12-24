@@ -1,26 +1,70 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { ReversibilityTier } from './types.js';
 
-export function canonicalJsonString(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalJsonString).join(',')}]`;
+const FORBIDDEN_CANONICAL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function canonicalJsonString(value: unknown, seen = new WeakSet<object>()): string {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean' || typeof value === 'string') {
+    return JSON.stringify(value);
   }
-  if (value !== null && typeof value === 'object') {
-    const entries = Object.keys(value as Record<string, unknown>)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('CANONICAL_JSON_NON_FINITE_NUMBER');
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+  if (typeof value === 'bigint' || typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol') {
+    throw new Error(`CANONICAL_JSON_UNSUPPORTED_TYPE:${typeof value}`);
+  }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new Error('CANONICAL_JSON_INVALID_DATE');
+    }
+    return JSON.stringify(value.toISOString());
+  }
+  if (value instanceof Map || value instanceof Set || value instanceof RegExp) {
+    throw new Error('CANONICAL_JSON_UNSUPPORTED_OBJECT');
+  }
+
+  if (seen.has(value)) {
+    throw new Error('CANONICAL_JSON_CIRCULAR_REFERENCE');
+  }
+  seen.add(value);
+
+  try {
+    if (Array.isArray(value)) {
+      const items = value.map((item) => canonicalJsonString(item, seen));
+      return `[${items.join(',')}]`;
+    }
+    const obj = value as Record<string, unknown>;
+    const ownNames = Object.getOwnPropertyNames(obj);
+    for (const k of ownNames) {
+      if (FORBIDDEN_CANONICAL_KEYS.has(k)) {
+        throw new Error(`CANONICAL_JSON_FORBIDDEN_KEY:${k}`);
+      }
+    }
+    const entries = Object.keys(obj)
       .sort()
-      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
-      .map((k) => `${JSON.stringify(k)}:${canonicalJsonString((value as Record<string, unknown>)[k])}`);
+      .filter((k) => obj[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${canonicalJsonString(obj[k], seen)}`);
     return `{${entries.join(',')}}`;
+  } finally {
+    seen.delete(value);
   }
-  return JSON.stringify(value);
 }
 
 export function computePayloadHash(
   tenantId: string,
   toolName: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  amountCents?: number
 ): string {
-  const canonical = canonicalJsonString({ tenantId, toolName, args });
+  const payload =
+    amountCents !== undefined
+      ? { tenantId, toolName, args, amountCents }
+      : { tenantId, toolName, args };
+  const canonical = canonicalJsonString(payload);
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
@@ -54,6 +98,26 @@ export class PayloadApprovalStore {
     } = {}
   ) {}
 
+  private pruneExpired(nowMs: number): void {
+    if (this.records.size > 1_000) {
+      for (const [id, rec] of this.records) {
+        if (!Number.isFinite(rec.expiresAtMs) || rec.expiresAtMs <= nowMs || rec.usedAtMs !== undefined) {
+          this.records.delete(id);
+        }
+      }
+    }
+    if (this.hourlyCount.size > 1_000) {
+      for (const [key, timestamps] of this.hourlyCount) {
+        const recent = timestamps.filter((ts) => ts > nowMs - 3_600_000);
+        if (recent.length === 0) {
+          this.hourlyCount.delete(key);
+        } else {
+          this.hourlyCount.set(key, recent);
+        }
+      }
+    }
+  }
+
   issueApproval(input: {
     tenantId: string;
     agentId: string;
@@ -62,10 +126,19 @@ export class PayloadApprovalStore {
     args: Record<string, unknown>;
     approvedBy: string;
     ttlMs?: number;
+    amountCents?: number;
   }): ApprovalRecord {
     const nowMs = (this.options.now ?? Date.now)();
+    const ttlMs = input.ttlMs ?? 300_000;
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new Error('INVALID_APPROVAL_TTL');
+    }
+
+    this.pruneExpired(nowMs);
+
     const maxPerHour = this.options.maxHighTierApprovalsPerHour ?? 50;
-    const recent = (this.hourlyCount.get(input.approvedBy) ?? []).filter(
+    const rateKey = JSON.stringify([input.tenantId, input.approvedBy]);
+    const recent = (this.hourlyCount.get(rateKey) ?? []).filter(
       (ts) => ts > nowMs - 3_600_000
     );
 
@@ -73,7 +146,7 @@ export class PayloadApprovalStore {
       throw new Error(`APPROVAL_RATE_LIMIT_EXCEEDED:${input.approvedBy}`);
     }
     recent.push(nowMs);
-    this.hourlyCount.set(input.approvedBy, recent);
+    this.hourlyCount.set(rateKey, recent);
 
     const record: ApprovalRecord = {
       approvalId: randomUUID(),
@@ -81,21 +154,22 @@ export class PayloadApprovalStore {
       agentId: input.agentId,
       toolName: input.toolName,
       tier: input.tier,
-      payloadHash: computePayloadHash(input.tenantId, input.toolName, input.args),
+      payloadHash: computePayloadHash(input.tenantId, input.toolName, input.args, input.amountCents),
       approvedBy: input.approvedBy,
       approvedAtMs: nowMs,
-      expiresAtMs: nowMs + (input.ttlMs ?? 300_000),
+      expiresAtMs: nowMs + ttlMs,
     };
     this.records.set(record.approvalId, record);
     return record;
   }
 
-  consumeApproval(input: {
+  verifyApproval(input: {
     approvalId: string;
     tenantId: string;
     agentId: string;
     toolName: string;
     args: Record<string, unknown>;
+    amountCents?: number;
   }): ApprovalVerificationResult {
     const nowMs = (this.options.now ?? Date.now)();
     const record = this.records.get(input.approvalId);
@@ -105,14 +179,19 @@ export class PayloadApprovalStore {
     if (record.usedAtMs !== undefined) {
       return { valid: false, reason: 'APPROVAL_ALREADY_CONSUMED' };
     }
-    if (record.expiresAtMs <= nowMs) {
+    if (!Number.isFinite(record.expiresAtMs) || record.expiresAtMs <= nowMs) {
       return { valid: false, reason: 'APPROVAL_EXPIRED' };
     }
     if (record.tenantId !== input.tenantId || record.agentId !== input.agentId || record.toolName !== input.toolName) {
       return { valid: false, reason: 'APPROVAL_CONTEXT_MISMATCH' };
     }
 
-    const actualHash = computePayloadHash(input.tenantId, input.toolName, input.args);
+    let actualHash: string;
+    try {
+      actualHash = computePayloadHash(input.tenantId, input.toolName, input.args, input.amountCents);
+    } catch {
+      return { valid: false, reason: 'APPROVAL_PAYLOAD_HASH_MISMATCH' };
+    }
     const matches =
       actualHash.length === record.payloadHash.length &&
       timingSafeEqual(Buffer.from(actualHash, 'utf8'), Buffer.from(record.payloadHash, 'utf8'));
@@ -121,7 +200,22 @@ export class PayloadApprovalStore {
       return { valid: false, reason: 'APPROVAL_PAYLOAD_HASH_MISMATCH' };
     }
 
-    record.usedAtMs = nowMs;
     return { valid: true, approval: record };
+  }
+
+  consumeApproval(input: {
+    approvalId: string;
+    tenantId: string;
+    agentId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    amountCents?: number;
+  }): ApprovalVerificationResult {
+    const check = this.verifyApproval(input);
+    if (!check.valid || !check.approval) {
+      return check;
+    }
+    check.approval.usedAtMs = (this.options.now ?? Date.now)();
+    return check;
   }
 }

@@ -321,7 +321,8 @@ describe('12-Point Adversarial Security Suite', () => {
     expect(first.status).toBe('UNKNOWN');
 
     const reconciled = await gw.reconcileUnknown({
-      idempotencyKey: 'wf-13:refund-1',
+      tenantId: 'tenant-a',
+      idempotencyKey: first.idempotencyKey,
       resolution: 'COMMITTED',
       afterState: { refundId: 're_verified_1' },
       reason: 'Confirmed via provider lookup',
@@ -368,8 +369,10 @@ describe('12-Point Adversarial Security Suite', () => {
           rows.set(String(params[0]), row);
           return { rows: [row as never] };
         }
-        if (sql.includes('WHERE idempotency_key = $1')) {
-          const match = [...rows.values()].find((r) => r.idempotency_key === params[0]);
+        if (sql.includes('WHERE tenant_id = $1 AND idempotency_key = $2')) {
+          const match = [...rows.values()].find(
+            (r) => r.tenant_id === params[0] && r.idempotency_key === params[1]
+          );
           return { rows: match ? [match as never] : [] };
         }
         if (sql.includes('UPDATE agent_effects')) {
@@ -380,8 +383,12 @@ describe('12-Point Adversarial Security Suite', () => {
           match.reason = params[3] ?? match.reason;
           return { rows: [match as never] };
         }
-        if (sql.includes('WHERE task_id = $1')) {
-          return { rows: [...rows.values()].filter((r) => r.task_id === params[0]) as never[] };
+        if (sql.includes('WHERE tenant_id = $1 AND task_id = $2')) {
+          return {
+            rows: [...rows.values()].filter(
+              (r) => r.tenant_id === params[0] && r.task_id === params[1]
+            ) as never[],
+          };
         }
         return { rows: [] };
       },
@@ -399,11 +406,12 @@ describe('12-Point Adversarial Security Suite', () => {
       payloadHash: 'abc',
       toolSchemaHash: 'def',
     });
-    expect((await pgLedger.findByIdempotencyKey('wf-pg:1'))?.id).toBe(created.id);
+    expect((await pgLedger.findByIdempotencyKey('t1', 'wf-pg:1'))?.id).toBe(created.id);
     const updated = await pgLedger.updateStatus(created.id, 'COMMITTED', {
       afterState: { ok: true },
     });
     expect(updated?.status).toBe('COMMITTED');
-    expect(await pgLedger.listByTask('task-pg')).toHaveLength(1);
+    expect(await pgLedger.listByTask('t1', 'task-pg')).toHaveLength(1);
+    expect(await pgLedger.listByTask('t2', 'task-pg')).toHaveLength(0);
   });
 });

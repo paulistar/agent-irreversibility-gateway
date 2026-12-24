@@ -1,6 +1,6 @@
 import { DelegationContext } from './types.js';
 
-const UNTRUSTED_IDENTITY_FIELDS = [
+const UNTRUSTED_IDENTITY_FIELDS = new Set<string>([
   'tenantId',
   'tenant_id',
   'userId',
@@ -9,7 +9,9 @@ const UNTRUSTED_IDENTITY_FIELDS = [
   'organization_id',
   'accountId',
   'account_id',
-] as const;
+]);
+
+const FORBIDDEN_PROTO_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
 
 export interface DelegationCheckResult {
   allowed: boolean;
@@ -19,6 +21,64 @@ export interface DelegationCheckResult {
 }
 
 export type TenantArgPolicy = 'reject' | 'strip';
+
+function sanitizeValue(
+  value: unknown,
+  policy: TenantArgPolicy,
+  depth = 0,
+  seen = new WeakSet<object>()
+): { ok: true; value: unknown } | { ok: false; reason: string } {
+  if (depth > 32) {
+    return { ok: false, reason: 'ARGS_MAX_DEPTH_EXCEEDED' };
+  }
+  if (value === null || typeof value !== 'object') {
+    return { ok: true, value };
+  }
+  if (value instanceof Date || value instanceof RegExp) {
+    return { ok: true, value };
+  }
+  if (seen.has(value)) {
+    return { ok: false, reason: 'ARGS_CIRCULAR_REFERENCE' };
+  }
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const res = sanitizeValue(item, policy, depth + 1, seen);
+      if (!res.ok) return res;
+      out.push(res.value);
+    }
+    return { ok: true, value: out };
+  }
+
+  const out: Record<string, unknown> = {};
+  const ownNames = Object.getOwnPropertyNames(value);
+  for (const key of ownNames) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      return { ok: false, reason: `UNTRUSTED_IDENTITY_ARG:${key}` };
+    }
+    if (!Object.prototype.propertyIsEnumerable.call(value, key)) {
+      continue;
+    }
+    if (UNTRUSTED_IDENTITY_FIELDS.has(key)) {
+      if (policy === 'reject') {
+        return { ok: false, reason: `UNTRUSTED_IDENTITY_ARG:${key}` };
+      }
+      continue;
+    }
+    const rawProp = (value as Record<string, unknown>)[key];
+    const res = sanitizeValue(rawProp, policy, depth + 1, seen);
+    if (!res.ok) return res;
+    Object.defineProperty(out, key, {
+      value: res.value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return { ok: true, value: out };
+}
 
 export function computeNarrowedScopes(ctx: DelegationContext): string[] {
   const taskSet = new Set(ctx.allowedScopes);
@@ -41,7 +101,7 @@ export async function validateDelegationAndArgs(
 ): Promise<DelegationCheckResult> {
   const nowMs = options.nowMs ?? Date.now();
 
-  if (ctx.expiresAtMs <= nowMs) {
+  if (!Number.isFinite(ctx.expiresAtMs) || ctx.expiresAtMs <= nowMs) {
     return {
       allowed: false,
       reason: 'TASK_CREDENTIAL_EXPIRED',
@@ -79,25 +139,19 @@ export async function validateDelegationAndArgs(
   }
 
   const policy = options.tenantArgPolicy ?? 'reject';
-  const sanitizedArgs: Record<string, unknown> = { ...args };
-
-  for (const field of UNTRUSTED_IDENTITY_FIELDS) {
-    if (field in sanitizedArgs) {
-      if (policy === 'reject') {
-        return {
-          allowed: false,
-          reason: `UNTRUSTED_IDENTITY_ARG:${field}`,
-          effectiveScopes,
-          sanitizedArgs: {},
-        };
-      }
-      delete sanitizedArgs[field];
-    }
+  const sanitized = sanitizeValue(args, policy);
+  if (!sanitized.ok) {
+    return {
+      allowed: false,
+      reason: sanitized.reason,
+      effectiveScopes,
+      sanitizedArgs: {},
+    };
   }
 
   return {
     allowed: true,
     effectiveScopes,
-    sanitizedArgs,
+    sanitizedArgs: sanitized.value as Record<string, unknown>,
   };
 }

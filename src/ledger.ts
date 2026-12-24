@@ -24,14 +24,14 @@ export interface EffectLedgerEntry {
 }
 
 export interface EffectLedgerStore {
-  findByIdempotencyKey(idempotencyKey: string): Promise<EffectLedgerEntry | null>;
+  findByIdempotencyKey(tenantId: string, idempotencyKey: string): Promise<EffectLedgerEntry | null>;
   append(entry: Omit<EffectLedgerEntry, 'id' | 'createdAtMs' | 'updatedAtMs'>): Promise<EffectLedgerEntry>;
   updateStatus(
     id: string,
     status: EffectStatus,
     patch?: { afterState?: unknown; reason?: string; expectedStatus?: EffectStatus }
   ): Promise<EffectLedgerEntry | null>;
-  listByTask(taskId: string): Promise<EffectLedgerEntry[]>;
+  listByTask(tenantId: string, taskId: string): Promise<EffectLedgerEntry[]>;
 }
 
 export const AGENT_EFFECTS_MIGRATION_SQL = `
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS agent_effects (
   agent_id TEXT NOT NULL,
   tool_name TEXT NOT NULL,
   reversibility_tier SMALLINT NOT NULL CHECK (reversibility_tier BETWEEN 0 AND 3),
-  idempotency_key TEXT NOT NULL UNIQUE,
+  idempotency_key TEXT NOT NULL,
   status TEXT NOT NULL CHECK (
     status IN ('PROPOSED', 'PENDING_APPROVAL', 'APPROVED', 'EXECUTING', 'COMMITTED', 'COMPENSATED', 'UNKNOWN', 'FAILED', 'DENIED')
   ),
@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS agent_effects (
   after_state JSONB,
   reason TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, idempotency_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_effects_tenant_task ON agent_effects (tenant_id, task_id);
@@ -68,8 +69,12 @@ export class InMemoryEffectLedger implements EffectLedgerStore {
 
   constructor(private readonly now: () => number = () => Date.now()) {}
 
-  async findByIdempotencyKey(idempotencyKey: string): Promise<EffectLedgerEntry | null> {
-    const id = this.byIdempotencyKey.get(idempotencyKey);
+  private scopeKey(tenantId: string, idempotencyKey: string): string {
+    return JSON.stringify([tenantId, idempotencyKey]);
+  }
+
+  async findByIdempotencyKey(tenantId: string, idempotencyKey: string): Promise<EffectLedgerEntry | null> {
+    const id = this.byIdempotencyKey.get(this.scopeKey(tenantId, idempotencyKey));
     if (!id) return null;
     return this.byId.get(id) ?? null;
   }
@@ -77,7 +82,8 @@ export class InMemoryEffectLedger implements EffectLedgerStore {
   async append(
     input: Omit<EffectLedgerEntry, 'id' | 'createdAtMs' | 'updatedAtMs'>
   ): Promise<EffectLedgerEntry> {
-    const existingId = this.byIdempotencyKey.get(input.idempotencyKey);
+    const scopedKey = this.scopeKey(input.tenantId, input.idempotencyKey);
+    const existingId = this.byIdempotencyKey.get(scopedKey);
     if (existingId) {
       throw new Error(`DUPLICATE_IDEMPOTENCY_KEY:${input.idempotencyKey}`);
     }
@@ -90,7 +96,7 @@ export class InMemoryEffectLedger implements EffectLedgerStore {
       updatedAtMs: nowMs,
     };
     this.byId.set(entry.id, entry);
-    this.byIdempotencyKey.set(entry.idempotencyKey, entry.id);
+    this.byIdempotencyKey.set(scopedKey, entry.id);
     return entry;
   }
 
@@ -113,8 +119,8 @@ export class InMemoryEffectLedger implements EffectLedgerStore {
     return updated;
   }
 
-  async listByTask(taskId: string): Promise<EffectLedgerEntry[]> {
-    return [...this.byId.values()].filter((e) => e.taskId === taskId);
+  async listByTask(tenantId: string, taskId: string): Promise<EffectLedgerEntry[]> {
+    return [...this.byId.values()].filter((e) => e.tenantId === tenantId && e.taskId === taskId);
   }
 }
 
@@ -177,10 +183,10 @@ export class PostgresEffectLedger implements EffectLedgerStore {
     private readonly now: () => number = () => Date.now()
   ) {}
 
-  async findByIdempotencyKey(idempotencyKey: string): Promise<EffectLedgerEntry | null> {
+  async findByIdempotencyKey(tenantId: string, idempotencyKey: string): Promise<EffectLedgerEntry | null> {
     const res = await this.db.query<PostgresEffectRow>(
-      `SELECT * FROM agent_effects WHERE idempotency_key = $1 LIMIT 1`,
-      [idempotencyKey]
+      `SELECT * FROM agent_effects WHERE tenant_id = $1 AND idempotency_key = $2 LIMIT 1`,
+      [tenantId, idempotencyKey]
     );
     return res.rows[0] ? mapEffectRow(res.rows[0]) : null;
   }
@@ -255,10 +261,10 @@ export class PostgresEffectLedger implements EffectLedgerStore {
     return res.rows[0] ? mapEffectRow(res.rows[0]) : null;
   }
 
-  async listByTask(taskId: string): Promise<EffectLedgerEntry[]> {
+  async listByTask(tenantId: string, taskId: string): Promise<EffectLedgerEntry[]> {
     const res = await this.db.query<PostgresEffectRow>(
-      `SELECT * FROM agent_effects WHERE task_id = $1 ORDER BY created_at ASC`,
-      [taskId]
+      `SELECT * FROM agent_effects WHERE tenant_id = $1 AND task_id = $2 ORDER BY created_at ASC`,
+      [tenantId, taskId]
     );
     return res.rows.map(mapEffectRow);
   }
